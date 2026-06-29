@@ -22,6 +22,7 @@ limitations under the License.
 #include <pybind11/pybind11.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <limits>
 #include <string>
 #include <unordered_set>
@@ -31,6 +32,8 @@ limitations under the License.
 #include "common/metrics.h"
 #include "common/types.h"
 #include "core/framework/multimodal/mm_data.h"
+#include "core/openonerec/openonerec_session_manager.h"
+#include "framework/block/block.h"
 #include "models/model_registry.h"
 #include "rec_engine.h"
 #include "runtime/xservice_client.h"
@@ -552,7 +555,16 @@ RecMaster::RecMaster(const Options& options)
       .kv_cache_transfer_mode(options_.kv_cache_transfer_mode())
       .enable_service_routing(options_.enable_service_routing())
       .rec_worker_max_concurrency(options_.rec_worker_max_concurrency());
-  scheduler_ = create_fixed_steps_scheduler(engine_.get(), scheduler_options);
+  // LlmRec (Qwen-based, e.g. OpenOneRec stage1) uses the same prefill+decode
+  // scheduling as LLMMaster. FixedStepsScheduler is kept for OneRec /
+  // multi-round.
+  if (rec_type_ == RecType::kLlmRec && !is_rec_multi_round_mode()) {
+    scheduler_ = create_continuous_scheduler(engine_.get(), scheduler_options);
+    LOG(INFO)
+        << "RecMaster(LlmRec): using ContinuousScheduler (Qwen decode path)";
+  } else {
+    scheduler_ = create_fixed_steps_scheduler(engine_.get(), scheduler_options);
+  }
 
   chat_template_ = nullptr;
   // Initialize chat template and tokenizer for LlmRec (Qwen3).
@@ -579,6 +591,8 @@ RecMaster::RecMaster(const Options& options)
   if (rec_type_ == RecType::kLlmRec) {
     mm_data_pipeline_ =
         create_pipeline(RecPipelineType::kLlmRecWithMmData, *this);
+    openonerec_session_manager_ =
+        std::make_unique<OpenOneRecSessionManager>(*this);
   }
 }
 
@@ -594,6 +608,9 @@ void RecMaster::run() {
     while (!stopped_.load(std::memory_order_relaxed)) {
       // move scheduler forward
       scheduler_->step(timeout);
+      if (openonerec_session_manager_) {
+        openonerec_session_manager_->drain_pending();
+      }
     }
     running_.store(false, std::memory_order_relaxed);
   });
@@ -602,12 +619,13 @@ void RecMaster::run() {
 }
 
 RecMaster::~RecMaster() {
-  // set stop flag
   stopped_.store(true, std::memory_order_relaxed);
-  // wait for the loop thread to finish
   if (loop_thread_.joinable()) {
     loop_thread_.join();
   }
+  // Drain request handlers before tearing down engine/workers.
+  scheduler_.reset();
+  threadpool_.reset();
 }
 
 void RecMaster::handle_request(
@@ -820,7 +838,9 @@ std::shared_ptr<Request> RecMaster::build_request_common(
       }
       for (const auto& s : sp.stop.value()) {
         std::vector<int> tmp_tokens;
-        if (!tokenizer_->encode(s, &tmp_tokens)) {
+        // Match incremental decode: stop strings must not get extra special
+        // tokens.
+        if (!tokenizer_->encode(s, &tmp_tokens, /*add_special_tokens=*/false)) {
           CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
                               "Failed to encode stop sequence");
           LOG(ERROR) << "Failed to encode stop sequence: " << s;
@@ -857,13 +877,105 @@ std::shared_ptr<Request> RecMaster::build_request_common(
                          sp.decode_address);
   req_state.rec_type = rec_type_;
   req_state.bos_token_id = model_args_.bos_token_id();
+  req_state.force_disable_chunked_prefill = sp.force_disable_chunked_prefill;
   auto request = std::make_shared<Request>(sp.request_id,
                                            sp.x_request_id,
                                            sp.x_request_time,
                                            std::move(req_state),
                                            sp.service_request_id,
                                            sp.source_xservice_addr);
+  if (sp.openonerec_initial_kv.has_value() && !request->sequences().empty()) {
+    const auto& initial_kv = sp.openonerec_initial_kv.value();
+    if (!initial_kv.blocks.empty() && initial_kv.cached_token_count > 0) {
+      auto* sequence = request->sequences()[0].get();
+      std::vector<Block> blocks = initial_kv.blocks;
+      sequence->kv_state().add_shared_kv_blocks(std::move(blocks),
+                                                prompt_tokens.size());
+      sequence->kv_state().set_kv_cache_tokens_num(
+          initial_kv.cached_token_count);
+    }
+  }
   return request;
+}
+
+bool RecMaster::encode_prompt(const std::string& text,
+                              std::vector<int32_t>* token_ids,
+                              bool add_special_tokens) {
+  if (!tokenizer_ || token_ids == nullptr) {
+    return false;
+  }
+  return tokenizer_->encode(text, token_ids, add_special_tokens);
+}
+
+std::vector<int32_t> RecMaster::encode_text(const std::string& text,
+                                            bool add_special_tokens) {
+  std::vector<int32_t> token_ids;
+  if (!encode_prompt(text, &token_ids, add_special_tokens)) {
+    return {};
+  }
+  return token_ids;
+}
+
+std::vector<int32_t> RecMaster::resolve_prompt_token_ids(
+    const std::string& prompt,
+    const std::optional<std::vector<int>>& prompt_tokens) {
+  if (prompt_tokens.has_value() && !prompt_tokens->empty()) {
+    return std::vector<int32_t>(prompt_tokens->begin(), prompt_tokens->end());
+  }
+  return encode_text(prompt, /*add_special_tokens=*/false);
+}
+
+OpenOneRecSessionManager& RecMaster::openonerec_sessions() {
+  CHECK(openonerec_session_manager_ != nullptr)
+      << "OpenOneRec session manager is not initialized";
+  return *openonerec_session_manager_;
+}
+
+void RecMaster::schedule_openonerec_request(
+    RequestParams sp,
+    std::string prompt,
+    std::optional<std::vector<int>> prompt_tokens,
+    OutputCallback callback,
+    std::function<void(const std::shared_ptr<Request>&)> on_request_created) {
+  schedule_request(std::move(sp),
+                   std::move(callback),
+                   [this,
+                    prompt = std::move(prompt),
+                    prompt_tokens = std::move(prompt_tokens),
+                    on_request_created = std::move(on_request_created)](
+                       const RequestParams& params, OutputCallback cb) mutable {
+                     std::vector<int32_t> tokens =
+                         resolve_prompt_token_ids(prompt, prompt_tokens);
+                     auto request =
+                         build_request_common(std::move(prompt),
+                                              std::move(tokens),
+                                              MMData(),
+                                              params,
+                                              std::move(cb),
+                                              /*build_stop_checker=*/true);
+                     if (request && on_request_created) {
+                       on_request_created(request);
+                     }
+                     return request;
+                   });
+}
+
+float RecMaster::gpu_cache_usage() const {
+  if (engine_ == nullptr || engine_->block_manager_pool() == nullptr) {
+    return 0.0f;
+  }
+  return engine_->block_manager_pool()->get_gpu_cache_usage_perc();
+}
+
+size_t RecMaster::num_free_kv_blocks() const {
+  if (engine_ == nullptr || engine_->block_manager_pool() == nullptr) {
+    return 0;
+  }
+  const auto free_blocks = engine_->block_manager_pool()->num_free_blocks();
+  if (free_blocks.empty()) {
+    return 0;
+  }
+  return *std::max_element(free_blocks.begin(), free_blocks.end());
 }
 
 }  // namespace xllm

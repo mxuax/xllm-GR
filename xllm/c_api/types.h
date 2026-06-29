@@ -427,7 +427,38 @@ typedef struct XLLM_CAPI_EXPORT XLLM_Response {
 
   /** REC/OneRec specific response extensions */
   XLLM_RecOutputs rec_outputs;
+
+  /** Whether openonerec_timing is populated */
+  bool has_openonerec_timing;
+
+  /** OpenOneRec stage latency breakdown */
+  struct {
+    double stage1_latency_ms;
+    double stage2_latency_ms;
+  } openonerec_timing;
 } XLLM_Response;
+
+/**
+ * @brief OpenOneRec two-stage inference parameters
+ */
+typedef struct XLLM_CAPI_EXPORT XLLM_OpenOneRecRequestParams {
+  bool enable_thinking;
+  uint32_t max_thinking_tokens;
+  uint32_t num_beams;
+  uint32_t max_sid_tokens;
+  float stage1_repetition_penalty;
+  float temperature;
+  float top_p;
+  int64_t top_k;
+  bool include_stop_in_output;
+  char thinking_stop[XLLM_META_STRING_FIELD_MAX_LEN];
+  char sid_begin_token[XLLM_META_STRING_FIELD_MAX_LEN];
+} XLLM_OpenOneRecRequestParams;
+
+typedef struct XLLM_OpenOneRecHandle XLLM_OpenOneRecHandle;
+
+typedef void (*XLLM_OpenOneRecCompletionCallback)(XLLM_Response* response,
+                                                  void* user_data);
 
 /**
  * @brief Enumeration of tensor data types

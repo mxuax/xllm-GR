@@ -43,6 +43,34 @@ inline size_t lcm_size_t(size_t a, size_t b) {
   return (a / std::gcd(a, b)) * b;
 }
 
+bool has_beam_decode_sequences(const std::vector<Sequence*>& sequences) {
+  return std::any_of(sequences.begin(), sequences.end(), [](Sequence* seq) {
+    return seq != nullptr && seq->check_beam_search() &&
+           !seq->is_prefill_stage();
+  });
+}
+
+bool has_chunked_prefill_sequences(const std::vector<Sequence*>& sequences) {
+  return std::any_of(sequences.begin(), sequences.end(), [](Sequence* seq) {
+    return seq != nullptr && seq->is_chunked_prefill_stage();
+  });
+}
+
+// Beam-search KV expansion is incorrect when the prompt is prefilled in
+// multiple chunked slices. Finish the remaining prompt in one step.
+size_t beam_safe_chunked_prefill_tokens(const Request& request,
+                                        Sequence& sequence,
+                                        size_t max_chunk_tokens,
+                                        size_t token_budget) {
+  const size_t kv_cached = sequence.kv_state().kv_cache_tokens_num();
+  const size_t remaining =
+      sequence.num_tokens() > kv_cached ? sequence.num_tokens() - kv_cached : 0;
+  if (!request.check_beam_search()) {
+    return std::min({max_chunk_tokens, token_budget, remaining});
+  }
+  return remaining;
+}
+
 // Round a chunked-prefill chunk size DOWN to a multiple of
 // `lcm(2 * cp_size, kv_split_size * block_size)`. Two constraints stack
 // here after the KV-split / CP decoupling refactor:
@@ -128,6 +156,15 @@ void ChunkedPrefillScheduler::handle_running_queue_requests(
          latency_budget > estimate_latency && remaining_seq_budget > 0) {
     std::shared_ptr<Request> request(running_queue->top());
 
+    bool defer_batch_build = false;
+
+    // Beam decode must not share a forward step with chunked-prefill slices.
+    // ContinuousScheduler never mixes them; doing so corrupts beam expansion.
+    if (request->check_beam_search() && !request->is_chunked_prefill_stage() &&
+        has_chunked_prefill_sequences(running_sequences_)) {
+      break;
+    }
+
     const size_t num_sequences = request->sequences().size();
     std::vector<Sequence*> candidate_sequences;
     std::vector<size_t> candidate_token_budgets;
@@ -140,93 +177,142 @@ void ChunkedPrefillScheduler::handle_running_queue_requests(
     size_t allocated_seqs = 0;
     double allocated_estimate_latency = 0;
 
-    for (auto& sequence : request->sequences()) {
-      // skip finished sequence.
-      if (sequence->finished()) {
+    const bool beam_decode_scheduled =
+        schedule_beam_decode_for_request(request,
+                                         latency_budget,
+                                         estimate_latency,
+                                         remaining_token_budget,
+                                         remaining_seq_budget,
+                                         candidate_sequences,
+                                         candidate_token_budgets,
+                                         has_enough_budget,
+                                         has_enough_blocks,
+                                         allocated_tokens,
+                                         allocated_seqs,
+                                         allocated_estimate_latency);
+
+    if (beam_decode_scheduled) {
+      if (request->preempted()) {
+        running_queue->pop_top();
+        if (request->offline()) {
+          waiting_priority_queue_offline_->push(request);
+        } else {
+          waiting_priority_queue_->push(request);
+        }
         continue;
       }
-
-      // no budget left
-
-      // The max tokens current sequence can handle.
-      const size_t assume_max_tokens =
-          std::min(max_tokens_per_chunk_for_prefill,
-                   remaining_token_budget - allocated_tokens);
-
-      size_t num_tokens = sequence->num_tokens();
-      size_t kv_cache_tokens_num = sequence->kv_state().kv_cache_tokens_num();
-
-      // FIXME: It does not consider the
-      // acutual handle token changes when enabling prefix cache. Need to
-      // refactor to seperate counting actual handling token and allocating
-      // blocks in `allocate_blocks_for`. Distinguish the number of tokens
-      // actually handled by current sequence in the prefill stage and the
-      // decode stage. Now Partially use `num_tokens_to_handle` to replace
-      // `current_step_handle_tokens`.
-      size_t num_tokens_to_handle =
-          sequence->is_chunked_prefill_stage()
-              ? std::min(assume_max_tokens, num_tokens - kv_cache_tokens_num)
-              : 1 + min_speculative_tokens_required_;
-
-      if (allocated_seqs + 1 > remaining_seq_budget ||
-          allocated_tokens + num_tokens_to_handle > remaining_token_budget) {
-        has_enough_budget = false;
-        break;
+      if (candidate_sequences.empty()) {
+        running_queue->pop_top();
+        continue;
       }
-      // for chunked prefill, we need to estimate latency according to
-      // `current_step_handle_tokens` which is totally precise.
-      double seq_estimate_latency = 0.0;
-      if (options_.enable_latency_aware_schedule()) {
-        seq_estimate_latency = profile_manager_->predict_step_time(
-            num_tokens_to_handle + kv_cache_tokens_num,
-            kv_cache_tokens_num,
-            false);
-        if (estimate_latency + allocated_estimate_latency +
-                seq_estimate_latency >
-            latency_budget) {
+    } else {
+      for (auto& sequence : request->sequences()) {
+        // skip finished sequence.
+        if (sequence->finished()) {
+          continue;
+        }
+
+        if (sequence->is_chunked_prefill_stage() &&
+            (has_beam_decode_sequences(running_sequences_) ||
+             has_beam_decode_sequences(candidate_sequences))) {
+          defer_batch_build = true;
+          VLOG(1)
+              << "OpenOneRec mixed batch rejected: chunked prefill with beam "
+                 "decode in flight";
+          break;
+        }
+
+        // no budget left
+
+        // The max tokens current sequence can handle.
+        const size_t assume_max_tokens =
+            std::min(max_tokens_per_chunk_for_prefill,
+                     remaining_token_budget - allocated_tokens);
+
+        size_t num_tokens = sequence->num_tokens();
+        size_t kv_cache_tokens_num = sequence->kv_state().kv_cache_tokens_num();
+
+        // FIXME: It does not consider the
+        // acutual handle token changes when enabling prefix cache. Need to
+        // refactor to seperate counting actual handling token and allocating
+        // blocks in `allocate_blocks_for`. Distinguish the number of tokens
+        // actually handled by current sequence in the prefill stage and the
+        // decode stage. Now Partially use `num_tokens_to_handle` to replace
+        // `current_step_handle_tokens`.
+        size_t num_tokens_to_handle =
+            sequence->is_chunked_prefill_stage()
+                ? beam_safe_chunked_prefill_tokens(
+                      *request,
+                      *sequence,
+                      max_tokens_per_chunk_for_prefill,
+                      remaining_token_budget - allocated_tokens)
+                : 1 + min_speculative_tokens_required_;
+
+        if (allocated_seqs + 1 > remaining_seq_budget ||
+            allocated_tokens + num_tokens_to_handle > remaining_token_budget) {
           has_enough_budget = false;
           break;
         }
+        // for chunked prefill, we need to estimate latency according to
+        // `current_step_handle_tokens` which is totally precise.
+        double seq_estimate_latency = 0.0;
+        if (options_.enable_latency_aware_schedule()) {
+          seq_estimate_latency = profile_manager_->predict_step_time(
+              num_tokens_to_handle + kv_cache_tokens_num,
+              kv_cache_tokens_num,
+              false);
+          if (estimate_latency + allocated_estimate_latency +
+                  seq_estimate_latency >
+              latency_budget) {
+            has_enough_budget = false;
+            break;
+          }
+        }
+
+        // actual tokens be handled,
+        // decode: 1 + num_speculative_tokens
+        // prefill: std::min(seq.num_tokens(), min_tokens_per_iter_for_prefill)
+        size_t current_step_handle_tokens = 0;
+        // no budget left
+        if (!allocate_blocks_for(sequence.get(),
+                                 num_tokens_to_handle,
+                                 &current_step_handle_tokens)) {
+          has_enough_blocks = false;
+          break;
+        }
+
+        // for chunked prefill, we need to estimate latency according to
+        // current_step_handle_tokens.
+        // TO IMPROVE and REFACTOR: seperate allocate
+        // prefix cache blocks and compute prefix cache match to estimate
+        // latency before acctually allocating blocks
+
+        // if (sequence->if_cache_block_for_prefill()) {
+        //   kv_cache_manager_->cache(sequence.get());
+        // }
+
+        // the new request do chunked prefill
+        if (sequence->kv_state().kv_cache_tokens_num() == 0 ||
+            sequence->is_chunked_prefill_stage()) {
+          prefill_stage_sequences.emplace_back(sequence.get());
+        }
+
+        // update the allocated tokens for the sequence
+        allocated_tokens += current_step_handle_tokens;
+        allocated_seqs += 1;
+        allocated_estimate_latency += seq_estimate_latency;
+        candidate_sequences.emplace_back(sequence.get());
+        candidate_token_budgets.emplace_back(current_step_handle_tokens);
       }
-
-      // actual tokens be handled,
-      // decode: 1 + num_speculative_tokens
-      // prefill: std::min(seq.num_tokens(), min_tokens_per_iter_for_prefill)
-      size_t current_step_handle_tokens = 0;
-      // no budget left
-      if (!allocate_blocks_for(
-              sequence.get(), assume_max_tokens, &current_step_handle_tokens)) {
-        has_enough_blocks = false;
-        break;
-      }
-
-      // for chunked prefill, we need to estimate latency according to
-      // current_step_handle_tokens.
-      // TO IMPROVE and REFACTOR: seperate allocate
-      // prefix cache blocks and compute prefix cache match to estimate latency
-      // before acctually allocating blocks
-
-      // if (sequence->if_cache_block_for_prefill()) {
-      //   kv_cache_manager_->cache(sequence.get());
-      // }
-
-      // the new request do chunked prefill
-      if (sequence->kv_state().kv_cache_tokens_num() == 0 ||
-          sequence->is_chunked_prefill_stage()) {
-        prefill_stage_sequences.emplace_back(sequence.get());
-      }
-
-      // update the allocated tokens for the sequence
-      allocated_tokens += current_step_handle_tokens;
-      allocated_seqs += 1;
-      allocated_estimate_latency += seq_estimate_latency;
-      candidate_sequences.emplace_back(sequence.get());
-      candidate_token_budgets.emplace_back(current_step_handle_tokens);
+    }
+    if (defer_batch_build) {
+      break;
     }
     CHECK(allocated_tokens <= remaining_token_budget);
     CHECK(allocated_seqs <= remaining_seq_budget);
 
-    if (has_enough_budget && has_enough_blocks) {
+    if (has_enough_budget && has_enough_blocks &&
+        !candidate_sequences.empty()) {
       // remove the request from the priority queue
       running_queue->pop_top();
       // add the request to the batch
@@ -330,6 +416,11 @@ void ChunkedPrefillScheduler::handle_prefill_requests(
   // they may contian many sequences, so we should check here.
   while (!waiting_priority_queue->empty() && remaining_token_budget > 0 &&
          latency_budget > estimate_latency && remaining_seq_budget > 0) {
+    // Do not admit new chunked prefill while beam decode is already batched.
+    if (has_beam_decode_sequences(running_sequences_)) {
+      break;
+    }
+
     // Memory-utilization short-circuit (added by the CP PR): when not in
     // disagg-PD mode, refuse to admit additional waiting prefill requests
     // once KV-cache utilization crosses the threshold so that decode tail
@@ -376,12 +467,22 @@ void ChunkedPrefillScheduler::handle_prefill_requests(
       }
 
       size_t num_tokens = prefill_sequence->num_tokens();
+      size_t kv_cache_tokens_num_for_align =
+          prefill_sequence->kv_state().kv_cache_tokens_num();
+      const size_t remaining_in_seq =
+          num_tokens > kv_cache_tokens_num_for_align
+              ? num_tokens - kv_cache_tokens_num_for_align
+              : 0;
       // The max tokens current sequence can handle.
       const size_t assume_max_tokens =
           std::min(max_tokens_per_chunk_for_prefill,
                    remaining_token_budget - allocated_tokens);
 
-      num_tokens = std::min(assume_max_tokens, num_tokens);
+      if (request->check_beam_search()) {
+        num_tokens = prefill_sequence->num_need_compute_tokens();
+      } else {
+        num_tokens = std::min(assume_max_tokens, num_tokens);
+      }
 
       // CP-aware chunk alignment: when CP is enabled and this is not the
       // last chunk for the sequence, snap the chunk size down to a multiple
@@ -389,22 +490,19 @@ void ChunkedPrefillScheduler::handle_prefill_requests(
       // balanced former/latter chunks and the prefix-cache invariant
       // `prefix_len % (cp_size * block_size) == 0` is maintained chunk to
       // chunk (see cp_kv_split.md §6.7). For non-CP, this is a no-op.
-      const size_t kv_cache_tokens_num_for_align =
-          prefill_sequence->kv_state().kv_cache_tokens_num();
-      const size_t remaining_in_seq =
-          prefill_sequence->num_tokens() > kv_cache_tokens_num_for_align
-              ? prefill_sequence->num_tokens() - kv_cache_tokens_num_for_align
-              : 0;
       // kv_split_size: FLAGS_kv_split_size > 0 takes priority (independent of
       // cp_size); otherwise fall back to cp_size for legacy parity. We read
       // FLAGS directly here because the scheduler holds no ParallelArgs.
       const int32_t kv_split_for_align =
           ::xllm::ParallelConfig::get_instance().kv_split_size_effective();
-      num_tokens = maybe_align_cp_chunk_tokens(num_tokens,
-                                               options_.cp_size(),
-                                               kv_split_for_align,
-                                               kv_cache_manager_->block_size(),
-                                               remaining_in_seq);
+      if (!request->check_beam_search()) {
+        num_tokens =
+            maybe_align_cp_chunk_tokens(num_tokens,
+                                        options_.cp_size(),
+                                        kv_split_for_align,
+                                        kv_cache_manager_->block_size(),
+                                        remaining_in_seq);
+      }
 
       if (remaining_token_budget < allocated_tokens + num_tokens ||
           remaining_seq_budget < allocated_seqs + 1) {
@@ -554,6 +652,9 @@ void ChunkedPrefillScheduler::handle_remaining_budget(
     }
     ++prefill_stage_seq_idx;
     Sequence* sequence = running_sequences_[i];
+    if (sequence->check_beam_search()) {
+      continue;
+    }
     size_t& token_budget = running_sequences_budgets_[i];
 
     // add previous allocated tokens back
@@ -596,17 +697,69 @@ void ChunkedPrefillScheduler::handle_remaining_budget(
   }
 }
 
+bool ChunkedPrefillScheduler::has_beam_search_work() const {
+  auto queue_has_beam = [](const std::unique_ptr<RequestPriorityQueue>& queue) {
+    if (queue->empty()) {
+      return false;
+    }
+    // RequestPriorityQueue may be heap-backed (no iterator support). Traverse a
+    // cloned queue by pop_top() so we never miss non-top beam requests.
+    auto copied = queue->clone();
+    while (!copied->empty()) {
+      std::shared_ptr<Request> request(copied->top());
+      if (request != nullptr && request->check_beam_search()) {
+        return true;
+      }
+      copied->pop_top();
+    }
+    return false;
+  };
+  if (queue_has_beam(waiting_priority_queue_) ||
+      queue_has_beam(waiting_priority_queue_offline_) ||
+      queue_has_beam(running_queue_) ||
+      queue_has_beam(running_queue_offline_)) {
+    return true;
+  }
+  return std::any_of(running_requests_.begin(),
+                     running_requests_.end(),
+                     [](const std::shared_ptr<Request>& request) {
+                       return request != nullptr &&
+                              request->check_beam_search();
+                     });
+}
+
+bool ChunkedPrefillScheduler::only_beam_decode_scheduling() const {
+  if (request_queue_.size() > 0) {
+    return false;
+  }
+  if (!waiting_priority_queue_->empty() ||
+      !waiting_priority_queue_offline_->empty() ||
+      !running_queue_offline_->empty()) {
+    return false;
+  }
+  if (running_queue_->empty() || running_queue_->size() != 1) {
+    return false;
+  }
+
+  std::shared_ptr<Request> request(running_queue_->top());
+  if (!request->check_beam_search() || request->is_chunked_prefill_stage()) {
+    return false;
+  }
+  for (const auto& seq : request->sequences()) {
+    if (!seq->finished() && seq->is_prefill_stage()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::vector<Batch> ChunkedPrefillScheduler::prepare_batch() {
-  Timer timer;
-  // propogate new requests to waiting_priority_queue_
+  // Drain new requests first so stage2 beam work is visible in waiting queues.
   std::shared_ptr<Request> request;
-  // read from request queue then push to waiting_priority_queue_
   while (request_queue_.read(request)) {
     CHECK(request);
 
-    // expand sequences to the target number if prefix cache is disabled.
     if (!enable_prefix_cache_) {
-      // expand sequences to the target number
       request->expand_sequences(false);
     }
 
@@ -617,12 +770,17 @@ std::vector<Batch> ChunkedPrefillScheduler::prepare_batch() {
         waiting_priority_queue_->push(request);
       }
     } else {
-      // request from prefill instance in disagge pd mode.
-      // NOTE: running_requests_ keep a batch of requests in running state,
-      //   sorted by priority from high to low.
       running_requests_.emplace_back(request);
     }
   }
+
+  // Stage2 beam (width>1) is corrupted by chunked KV budgeting / partial
+  // prefill. Use ContinuousScheduler for the whole stage2 lifecycle.
+  if (has_beam_search_work()) {
+    return ContinuousScheduler::prepare_batch();
+  }
+
+  Timer timer;
 
   // handle finished/cancelled requests
   std::vector<std::shared_ptr<Request>> finished_requests;
@@ -869,6 +1027,11 @@ void ChunkedPrefillScheduler::allocate_shared_blocks_for(Sequence* sequence) {
     return;
   }
   if (sequence->is_chunked_prefill_stage()) {
+    // Mid-chunk prefix-cache attach produces misaligned block hashes when
+    // chunked prefill is combined with prefix caching (OpenOneRec stage2).
+    if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
+      return;
+    }
     const size_t max_tokens_per_chunk_for_prefill =
         std::max(options_.max_tokens_per_chunk_for_prefill(), 64);
     size_t total_chunked_size =

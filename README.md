@@ -29,6 +29,7 @@ limitations under the License. -->
 
 
 ### 📢 News
+- **OpenOneRec on CUDA**: Native two-stage OpenOneRec inference (Stage1 CoT + Stage2 SID beam search) with async continuous batching, KV bridge, and dedicated `rec_beam_search` kernel. **~3–5×** throughput vs vLLM CB on H800 in fair benchmarks; see [OpenOneRec guide](benchmarks/openonerec/README.md) and [adaptation notes](docs/openonerec/adaptation_summary.md).
 - 2026-04-24: 🎉 We day-0 support the [DeepSeek-V4](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) model, please refer to the [Deployment Document](https://github.com/jd-opensource/xllm/blob/preview/deepseek-v4-mlu/testspace/run_deepseek_v4.sh) for deployment.
 - 2026-02-12: 🎉 We day-0 support high-performance inference for the [GLM-5](https://github.com/zai-org/GLM-5) model, please refer to the [Deployment Document](https://github.com/zai-org/GLM-5/blob/main/example/ascend.md) for deployment.
 - 2025-12-21: 🎉 We day-0 support high-performance inference for the [GLM-4.7](https://github.com/zai-org) model.
@@ -90,6 +91,28 @@ limitations under the License. -->
 | DCU      | BW1000  |                 |
 
 Besides, please check the supported models on different hardwares at [Supported Models List](docs/en/supported_models.md).
+
+---
+
+## OpenOneRec (CUDA)
+
+This repository includes a full **OpenOneRec** adaptation for NVIDIA GPUs: a fixed **Stage1 (thinking) + Stage2 (beam=32 SID)** pipeline implemented inside the xLLM rec engine—not as a wrapper around generic `generate()`.
+
+**Quick path**
+
+```bash
+python setup.py build --generate-so true
+bash scripts/smoke_test_openonerec.sh OpenOneRec/OneRec-1.7B cuda:0
+```
+
+**vs vLLM (H800, OneRec-1.7B, 254 samples, aligned B/I)**  
+xLLM reaches **~3.3×** throughput on single-GPU fair compare and up to **7.14 req/s** (vs vLLM ~1.4 req/s) at high inflight—the gap is almost entirely **Stage2** latency (vLLM: per-beam one-token sub-requests; xLLM: single batched beam kernel + KV bridge).
+
+| Doc | Content |
+|-----|---------|
+| [benchmarks/openonerec/README.md](benchmarks/openonerec/README.md) | **Deploy, run, tune, reproduce benchmarks** |
+| [docs/openonerec/adaptation_summary.md](docs/openonerec/adaptation_summary.md) | Architecture, C API, full result tables |
+| [docker/README.md](docker/README.md) | `xllm-openonerec-runtime` container image |
 
 ---
 

@@ -332,6 +332,54 @@ XLLM_CAPI_EXPORT XLLM_Response* xllm_rec_chat_completions(
  */
 XLLM_CAPI_EXPORT void xllm_rec_free_response(XLLM_Response* resp);
 
+/**
+ * @brief Initialize OpenOneRec request params with defaults.
+ */
+XLLM_CAPI_EXPORT void xllm_rec_openonerec_request_params_default(
+    XLLM_OpenOneRecRequestParams* params);
+
+/**
+ * @brief Run OpenOneRec two-stage inference (CoT + SID beam).
+ */
+XLLM_CAPI_EXPORT XLLM_Response* xllm_rec_openonerec_generate(
+    XLLM_REC_Handler* handler,
+    const char* model_id,
+    const char* prompt,
+    const int32_t* prompt_token_ids,
+    size_t prompt_token_ids_size,
+    uint32_t timeout_ms,
+    const XLLM_OpenOneRecRequestParams* params);
+
+/**
+ * @brief Submit OpenOneRec inference asynchronously.
+ */
+XLLM_CAPI_EXPORT XLLM_OpenOneRecHandle* xllm_rec_openonerec_generate_async(
+    XLLM_REC_Handler* handler,
+    const char* model_id,
+    const char* prompt,
+    const int32_t* prompt_token_ids,
+    size_t prompt_token_ids_size,
+    const XLLM_OpenOneRecRequestParams* params,
+    XLLM_OpenOneRecCompletionCallback callback,
+    void* user_data);
+
+/**
+ * @brief Poll async OpenOneRec handle for completion.
+ */
+XLLM_CAPI_EXPORT XLLM_Response* xllm_rec_openonerec_try_get(
+    XLLM_OpenOneRecHandle* handle);
+
+/**
+ * @brief Cancel an in-flight OpenOneRec async request.
+ */
+XLLM_CAPI_EXPORT void xllm_rec_openonerec_cancel(XLLM_OpenOneRecHandle* handle);
+
+/**
+ * @brief Free async OpenOneRec handle (does not free response).
+ */
+XLLM_CAPI_EXPORT void xllm_rec_openonerec_free_handle(
+    XLLM_OpenOneRecHandle* handle);
+
 #ifdef __cplusplus
 }
 #endif

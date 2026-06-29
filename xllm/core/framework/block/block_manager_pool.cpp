@@ -404,6 +404,9 @@ void BlockManagerPool::cache(Sequence* sequence) {
     // Prefix cache is not supported for CompositeBlockManager yet.
     return;
   }
+  if (options_.enable_prefix_cache() && sequence->is_chunked_prefill_stage()) {
+    return;
+  }
   const auto token_ids = sequence->cached_tokens();
   auto* blocks = sequence->kv_state().mutable_kv_blocks();
   auto existed_shared_blocks_num = sequence->kv_state().shared_kv_blocks_num();

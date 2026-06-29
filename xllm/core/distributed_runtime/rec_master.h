@@ -32,6 +32,8 @@ limitations under the License.
 
 namespace xllm {
 
+class OpenOneRecSessionManager;
+
 class RecMaster : public Master {
  public:
   explicit RecMaster(const Options& options);
@@ -64,6 +66,30 @@ class RecMaster : public Master {
   void run() override;
 
   RecType rec_type() const { return rec_type_; }
+
+  bool encode_prompt(const std::string& text,
+                     std::vector<int32_t>* token_ids,
+                     bool add_special_tokens);
+
+  std::vector<int32_t> encode_text(const std::string& text,
+                                   bool add_special_tokens);
+
+  std::vector<int32_t> resolve_prompt_token_ids(
+      const std::string& prompt,
+      const std::optional<std::vector<int>>& prompt_tokens);
+
+  OpenOneRecSessionManager& openonerec_sessions();
+
+  void schedule_openonerec_request(
+      RequestParams sp,
+      std::string prompt,
+      std::optional<std::vector<int>> prompt_tokens,
+      OutputCallback callback,
+      std::function<void(const std::shared_ptr<Request>&)> on_request_created =
+          nullptr);
+
+  float gpu_cache_usage() const;
+  size_t num_free_kv_blocks() const;
 
  private:
   using RequestBuilder =
@@ -176,7 +202,7 @@ class RecMaster : public Master {
   std::unique_ptr<RecMasterPipeline> pipeline_;
   std::unique_ptr<RecMasterPipeline> mm_data_pipeline_;
 
-  std::unique_ptr<FixedStepsScheduler> scheduler_;
+  std::unique_ptr<ContinuousScheduler> scheduler_;
   // model args
   ModelArgs model_args_;
   RecType rec_type_ = RecType::kNone;
@@ -191,6 +217,8 @@ class RecMaster : public Master {
 
   // flag to indicate if the handler is running
   std::atomic<bool> running_{false};
+
+  std::unique_ptr<OpenOneRecSessionManager> openonerec_session_manager_;
 };
 
 }  // namespace xllm

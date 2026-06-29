@@ -63,6 +63,8 @@ void Request::create_sequences_group() {
   sequence_params.sample_slots = &(state_.sample_slots);
   sequence_params.sampling_param = &(state_.sampling_param);
   sequence_params.stopping_checker = &(state_.stopping_checker);
+  sequence_params.force_disable_chunked_prefill =
+      state_.force_disable_chunked_prefill;
   sequences_group_ = std::make_unique<SequencesGroup>(state_.prompt,
                                                       state_.prompt_tokens,
                                                       state_.input_embedding,

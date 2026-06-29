@@ -30,6 +30,7 @@ limitations under the License.
 #include "core/common/macros.h"
 #include "core/common/types.h"
 #include "embedding.pb.h"
+#include "framework/block/block.h"
 #include "multimodal.pb.h"
 #include "request.h"
 #include "request_output.h"
@@ -37,6 +38,11 @@ limitations under the License.
 #include "sample_slot.h"
 
 namespace xllm {
+
+struct OpenOneRecInitialKV {
+  std::vector<Block> blocks;
+  size_t cached_token_count = 0;
+};
 
 struct RequestParams {
   RequestParams() = default;
@@ -170,6 +176,12 @@ struct RequestParams {
   bool is_sample_request = false;
 
   std::vector<SampleSlot> sample_slots;
+
+  // OpenOneRec: disable chunked prefill for this request (stage-2 beam).
+  bool force_disable_chunked_prefill = false;
+
+  // OpenOneRec: pre-attached KV blocks from stage-1 bridge.
+  std::optional<OpenOneRecInitialKV> openonerec_initial_kv;
 };
 
 }  // namespace xllm

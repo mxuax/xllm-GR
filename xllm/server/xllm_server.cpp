@@ -315,7 +315,11 @@ void XllmServer::stop() {
     return;
   }
   server_->Stop(0);
-  server_->Join();
+  // When run() was called on a worker thread, that thread owns Join(). Calling
+  // Join() here would deadlock with the thread blocked in run().
+  if (!has_initialized_) {
+    server_->Join();
+  }
 }
 
 }  // namespace xllm

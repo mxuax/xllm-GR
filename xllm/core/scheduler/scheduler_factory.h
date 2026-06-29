@@ -47,7 +47,7 @@ std::unique_ptr<DiTScheduler> create_dit_scheduler(
     Engine* engine,
     DiTScheduler::Options options);
 
-std::unique_ptr<FixedStepsScheduler> create_fixed_steps_scheduler(
+std::unique_ptr<ContinuousScheduler> create_fixed_steps_scheduler(
     Engine* engine,
     ContinuousScheduler::Options options);
 

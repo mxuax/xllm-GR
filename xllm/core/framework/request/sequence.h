@@ -101,6 +101,8 @@ struct SequenceParams {
   // stopping checker
   // reference from request
   StoppingChecker* stopping_checker;  // not owned
+
+  bool force_disable_chunked_prefill = false;
 };
 
 class Sequence final {
@@ -127,6 +129,9 @@ class Sequence final {
 
   // check if in prefill stage
   bool is_chunked_prefill_stage() const {
+    if (sequence_params_.force_disable_chunked_prefill) {
+      return false;
+    }
     return stage() == SequenceStage::CHUNKED_PREFILL;
   }
   bool is_prefill_stage() const { return stage() != SequenceStage::DECODE; }

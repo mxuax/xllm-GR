@@ -26,6 +26,7 @@ limitations under the License.
 #include "common/metrics.h"
 #include "core/common/global_flags.h"
 #include "core/framework/config/execution_config.h"
+#include "core/framework/config/scheduler_config.h"
 #include "framework/kv_cache/kv_cache_shape.h"
 #include "framework/model/model_args.h"
 #include "framework/model_loader.h"
@@ -374,16 +375,20 @@ std::vector<ForwardInput> RecEngine::LlmRecEnginePipeline::prepare_inputs(
 
     batched_inputs.emplace_back(std::move(batch[dp_rank].prepare_forward_input(
         engine_.args_, engine_.threadpool_.get())));
+    const BatchForwardType& current_batch_forward_type =
+        batched_inputs[dp_rank].input_params.meta.batch_forward_type;
     dp_global_token_nums[dp_rank] =
         static_cast<int32_t>(batched_inputs[dp_rank].host_token_ids().numel());
     if (batch_forward_type.is_empty() &&
-        !batched_inputs[dp_rank]
-             .input_params.meta.batch_forward_type.is_empty()) {
-      batch_forward_type =
-          batched_inputs[dp_rank].input_params.meta.batch_forward_type;
+        !current_batch_forward_type.is_empty()) {
+      batch_forward_type = current_batch_forward_type;
+      // Align with LLMEngine: chunked prefill uses PREFILL forward semantics.
+      if (batch_forward_type.is_chunked_prefill()) {
+        batch_forward_type = BatchForwardType::PREFILL;
+      }
     }
     dp_is_decode[dp_rank] =
-        batch_forward_type.is_decode() &&
+        current_batch_forward_type.is_decode() &&
         batched_inputs[dp_rank].input_params.meta.q_max_seq_len == 1;
   }
 
@@ -407,95 +412,58 @@ ForwardOutput RecEngine::LlmRecEnginePipeline::step(
     return {};
   }
 
+  Timer timer;
   DCHECK(engine_.dp_size_ == static_cast<int32_t>(batches.size()))
       << "Split DP batch failed with dp_size as " << engine_.dp_size_
       << " and actual batch size as " << batches.size() << ".";
 
-  auto run_one_step = [this, &batches](int step_idx) -> bool {
-    Timer timer;
-    auto forward_inputs = prepare_inputs(batches);
-    COUNTER_ADD(prepare_input_latency_microseconds,
-                timer.elapsed_microseconds());
+  // Single forward step per scheduler tick, aligned with LLMEngine::step.
+  auto forward_inputs = prepare_inputs(batches);
+  COUNTER_ADD(prepare_input_latency_microseconds, timer.elapsed_microseconds());
 
-    const bool all_empty = std::all_of(forward_inputs.begin(),
-                                       forward_inputs.end(),
-                                       [](const ForwardInput& input) {
-                                         return !input.token_ids.defined() ||
-                                                input.token_ids.numel() == 0;
-                                       });
-    if (all_empty) {
-      return false;
-    }
-
-    std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
-    futures.reserve(engine_.worker_clients_num_);
-
-    timer.reset();
-    for (size_t worker_rank = 0; worker_rank < engine_.worker_clients_num_;
-         ++worker_rank) {
-      auto dp_rank = worker_rank / engine_.dp_local_tp_size_;
-      futures.emplace_back(
-          engine_.worker_clients_[worker_rank]->step_remote_async(
-              forward_inputs[dp_rank]));
-    }
-    auto results = folly::collectAll(futures).get();
-
-    if (step_idx == 0) {
-      COUNTER_ADD(rec_first_token_latency_microseconds,
-                  timer.elapsed_microseconds());
-    } else if (step_idx == 1) {
-      COUNTER_ADD(rec_second_token_latency_microseconds,
-                  timer.elapsed_microseconds());
-    } else if (step_idx == 2) {
-      COUNTER_ADD(rec_third_token_latency_microseconds,
-                  timer.elapsed_microseconds());
-    }
-
-    timer.reset();
-    size_t dp_rank = 0;
-    for (size_t worker_rank = 0; worker_rank < engine_.worker_clients_num_;
-         worker_rank += engine_.dp_local_tp_size_) {
-      auto result = results[worker_rank].value();
-      if (!result.has_value()) {
-        LOG(FATAL) << "Failed to execute model, result has no value";
-      }
-      if (result.value().src_seq_idxes.empty()) {
-        batches[dp_rank].process_sample_output(result.value(), false);
-      } else {
-        batches[dp_rank].process_beam_search_output(result.value(), false);
-        // Transfer src_blocks_ to blocks_ for beam search sequences
-        // RecEngine doesn't have Scheduler/BlockManagerPool to trigger this
-        for (size_t i = 0; i < batches[dp_rank].size(); ++i) {
-          auto* seq = batches[dp_rank][i];
-          if (seq->check_beam_search() &&
-              !seq->kv_state().src_blocks().empty()) {
-            seq->kv_state().process_beam_search(std::nullopt);
-          }
-        }
-      }
-      // Refresh sequences_ from sequence_groups_ after beam search processing.
-      // This is needed because SequencesGroup::process_beam_search() replaces
-      // its internal sequences_, invalidating pointers in Batch::sequences_.
-      batches[dp_rank].refresh_sequences_from_groups();
-      ++dp_rank;
-    }
-    COUNTER_ADD(rec_sampling_latency_microseconds,
-                timer.elapsed_microseconds());
-    return true;
-  };
-
-  // Get dynamic max steps from batch (based on max_tokens in requests)
-  const size_t max_steps = get_max_steps_from_batch(batches);
-
-  for (size_t step_idx = 0; step_idx < max_steps; ++step_idx) {
-    if (!run_one_step(step_idx)) {
-      break;
-    }
+  const bool all_empty = std::all_of(forward_inputs.begin(),
+                                     forward_inputs.end(),
+                                     [](const ForwardInput& input) {
+                                       return !input.token_ids.defined() ||
+                                              input.token_ids.numel() == 0;
+                                     });
+  if (all_empty) {
+    return {};
   }
 
-  for (auto& batch : batches) {
-    batch.finish();
+  std::vector<folly::SemiFuture<std::optional<RawForwardOutput>>> futures;
+  futures.reserve(engine_.worker_clients_num_);
+
+  timer.reset();
+  for (size_t worker_rank = 0; worker_rank < engine_.worker_clients_num_;
+       ++worker_rank) {
+    const auto dp_rank = worker_rank / engine_.dp_local_tp_size_;
+    futures.emplace_back(
+        engine_.worker_clients_[worker_rank]->step_remote_async(
+            forward_inputs[dp_rank]));
   }
+  auto results = folly::collectAll(futures).get();
+  COUNTER_ADD(rec_first_token_latency_microseconds,
+              timer.elapsed_microseconds());
+
+  timer.reset();
+  size_t dp_rank = 0;
+  for (size_t worker_rank = 0; worker_rank < engine_.worker_clients_num_;
+       worker_rank += engine_.dp_local_tp_size_) {
+    auto result = results[worker_rank].value();
+    if (!result.has_value()) {
+      LOG(FATAL) << "Failed to execute model, result has no value";
+    }
+    if (result.value().src_seq_idxes.empty()) {
+      batches[dp_rank].process_sample_output(result.value(), false);
+    } else {
+      batches[dp_rank].process_beam_search_output(result.value(), false);
+    }
+    batches[dp_rank].refresh_sequences_from_groups();
+    ++dp_rank;
+  }
+  COUNTER_ADD(rec_sampling_latency_microseconds, timer.elapsed_microseconds());
+
   return {};
 }
 
@@ -514,31 +482,6 @@ RecEngine::LlmRecEnginePipeline::get_active_activation_memory() const {
     active_activation_memories.emplace_back(result.value());
   }
   return active_activation_memories;
-}
-
-size_t RecEngine::LlmRecEnginePipeline::get_max_steps_from_batch(
-    std::vector<Batch>& batches) const {
-  size_t max_steps = 0;
-  bool has_stopping_checker = false;
-  for (auto& batch : batches) {
-    // Use get_sequences() to handle both sequences_ and sequence_groups_
-    // This ensures compatibility with both LlmRec and OneRec scenarios
-    auto sequences = batch.get_sequences();
-    for (auto* seq : sequences) {
-      const auto* stopping_checker = seq->stopping_checker();
-      if (stopping_checker) {
-        has_stopping_checker = true;
-        max_steps =
-            std::max(max_steps, stopping_checker->get_max_generated_tokens());
-      }
-    }
-  }
-  // If has stopping_checker, use max_tokens from it;
-  // otherwise fall back to kRecDecodeSteps for OneRec compatibility
-  if (has_stopping_checker && max_steps > 0) {
-    return max_steps;
-  }
-  return kRecDecodeSteps;
 }
 
 // ============================================================

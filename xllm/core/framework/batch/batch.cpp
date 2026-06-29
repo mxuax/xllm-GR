@@ -67,6 +67,21 @@ Token make_empty_logprob_placeholder(const Sequence& seq) {
   return Token(placeholder_token_id);
 }
 
+bool should_run_beam_search_for_group(SequencesGroup* group) {
+  if (group == nullptr || !group->check_beam_search()) {
+    return false;
+  }
+  if (!::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
+    return true;
+  }
+  for (const auto& seq : group->sequences()) {
+    if (seq != nullptr && seq->is_prefill_stage()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 Batch::Batch(Sequence* sequence) { add(sequence); }
@@ -692,22 +707,25 @@ void Batch::process_sample_output(const SampleOutput& sample_output,
 }
 
 bool Batch::update_sequence_state(Sequence* seq, bool replace_fake_token) {
-  // In chunked prefill case, if enable_schedule_overlap, we need the
-  // prefill-or-not state of last stage, otherwise, we need the state
-  // of current stage.
-  if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
-    if (!replace_fake_token && seq->is_chunked_prefill_stage()) {
+  // Never append sampled tokens during prefill (PREFILL or CHUNKED_PREFILL).
+  // This must be independent of global enable_chunked_prefill(): OpenOneRec
+  // stage2 temporarily disables chunked scheduling, while some sequences are
+  // still in prefill stage and must keep this guard.
+  if (!replace_fake_token && seq->is_prefill_stage()) {
+    if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill()) {
       seq->pre_scheduled_step_prefill_queue().push(true);
       // if not replace_fake_token, pop out here to avoid endless growth
       if (seq->pre_scheduled_step_prefill_queue().size() > 2) {
         seq->pre_scheduled_step_prefill_queue().pop();
       }
-      return true;
-    } else if (replace_fake_token &&
-               seq->pre_scheduled_step_prefill_queue().front()) {
-      seq->pre_scheduled_step_prefill_queue().pop();
-      return true;
     }
+    return true;
+  }
+  if (::xllm::SchedulerConfig::get_instance().enable_chunked_prefill() &&
+      replace_fake_token && !seq->pre_scheduled_step_prefill_queue().empty() &&
+      seq->pre_scheduled_step_prefill_queue().front()) {
+    seq->pre_scheduled_step_prefill_queue().pop();
+    return true;
   }
   return false;
 }
@@ -738,7 +756,9 @@ void Batch::append_token_for_sequence(Sequence* seq,
 
 void Batch::process_beam_search(bool force_requested_result_size) {
   for (auto* sequence_group : sequence_groups_) {
-    sequence_group->process_beam_search(force_requested_result_size);
+    if (should_run_beam_search_for_group(sequence_group)) {
+      sequence_group->process_beam_search(force_requested_result_size);
+    }
   }
 }
 
@@ -811,6 +831,10 @@ void Batch::process_beam_search_output(const RawForwardOutput& raw_output,
   for (size_t sequence_group_id = 0;
        sequence_group_id < sequence_groups_.size();
        sequence_group_id++) {
+    if (!should_run_beam_search_for_group(
+            sequence_groups_[sequence_group_id])) {
+      continue;
+    }
     update_for_sequence_group(sequence_group_id);
   }
 }

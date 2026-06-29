@@ -79,6 +79,13 @@ class ChunkedPrefillScheduler : public ContinuousScheduler {
                                size_t& remaining_token_budget,
                                std::vector<Sequence*>& prefill_stage_sequences,
                                bool& blocks_exhausted);
+
+  // True when only beam-width>1 decode is pending (no new prefill/chunk work).
+  // OpenOneRec stage2 multi-beam decode must use ContinuousScheduler batching.
+  bool only_beam_decode_scheduling() const;
+
+  // Any beam-width>1 request in waiting/running queues (stage2 OpenOneRec).
+  bool has_beam_search_work() const;
 };
 
 }  // namespace xllm

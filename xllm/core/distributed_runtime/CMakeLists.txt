@@ -23,6 +23,11 @@ cc_library(
     speculative_engine.h
     rec_engine.h
     rec_master.h
+    openonerec_orchestrator.h
+    ../openonerec/openonerec_kv_bridge.h
+    ../openonerec/openonerec_admission_controller.h
+    ../openonerec/openonerec_session_manager.h
+    ../openonerec/openonerec_session.h
     disagg_pd_service.h
     disagg_pd_service_impl.h
     pd_ooc_service.h
@@ -44,6 +49,10 @@ cc_library(
     speculative_engine.cpp
     rec_engine.cpp
     rec_master.cpp
+    openonerec_orchestrator.cpp
+    ../openonerec/openonerec_kv_bridge.cpp
+    ../openonerec/openonerec_admission_controller.cpp
+    ../openonerec/openonerec_session_manager.cpp
     disagg_pd_service.cpp
     disagg_pd_service_impl.cpp
     pd_ooc_service.cpp

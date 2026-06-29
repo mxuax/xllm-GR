@@ -583,6 +583,133 @@ void ContinuousScheduler::handle_prefill_requests(
   }
 }
 
+bool ContinuousScheduler::schedule_beam_decode_for_request(
+    const std::shared_ptr<Request>& request,
+    double& latency_budget,
+    double& estimate_latency,
+    size_t& remaining_token_budget,
+    size_t& remaining_seq_budget,
+    std::vector<Sequence*>& candidate_sequences,
+    std::vector<size_t>& candidate_token_budgets,
+    bool& has_enough_budget,
+    bool& has_enough_blocks,
+    size_t& allocated_tokens,
+    size_t& allocated_seqs,
+    double& allocated_estimate_latency) {
+  if (!request->check_beam_search() || request->is_chunked_prefill_stage()) {
+    return false;
+  }
+  for (auto& seq : request->sequences()) {
+    if (!seq->finished() && seq->is_prefill_stage()) {
+      return false;
+    }
+  }
+
+  candidate_sequences.clear();
+  candidate_token_budgets.clear();
+  has_enough_budget = true;
+  has_enough_blocks = true;
+  allocated_tokens = 0;
+  allocated_seqs = 0;
+  allocated_estimate_latency = 0;
+
+  std::vector<Sequence*> active_sequences;
+  active_sequences.reserve(request->sequences().size());
+  for (auto& seq : request->sequences()) {
+    if (!seq->finished()) {
+      active_sequences.emplace_back(seq.get());
+    }
+  }
+  if (active_sequences.empty()) {
+    return true;
+  }
+
+  const size_t decode_step_tokens = min_speculative_tokens_required_ + 1;
+  if (decode_step_tokens * active_sequences.size() > remaining_token_budget ||
+      active_sequences.size() > remaining_seq_budget) {
+    has_enough_budget = false;
+  }
+
+  if (has_enough_budget && options_.enable_latency_aware_schedule() &&
+      !(options_.instance_role().has_value() &&
+        options_.instance_role().value() == InstanceRole::PREFILL)) {
+    for (auto* sequence : active_sequences) {
+      const double seq_estimate_latency =
+          profile_manager_->predict_step_time(sequence, false);
+      if (estimate_latency + allocated_estimate_latency + seq_estimate_latency >
+          latency_budget) {
+        has_enough_budget = false;
+        break;
+      }
+      allocated_estimate_latency += seq_estimate_latency;
+    }
+  }
+
+  allocated_estimate_latency = 0.0;
+
+  if (has_enough_budget) {
+    const size_t block_size = kv_cache_manager_->block_size();
+    size_t needed_blocks = 0;
+    for (auto* sequence : active_sequences) {
+      const size_t updated_num_tokens =
+          sequence->num_tokens() + min_speculative_tokens_required_;
+      needed_blocks += estimate_decode_extra_blocks(
+          sequence, updated_num_tokens, block_size);
+    }
+
+    const int32_t dp_rank = active_sequences.front()->dp_rank();
+    const size_t free_blocks =
+        get_sequence_free_blocks_for_rank(kv_cache_manager_, dp_rank);
+    if (needed_blocks > free_blocks) {
+      has_enough_blocks = false;
+    }
+  }
+
+  if (has_enough_budget && has_enough_blocks) {
+    bool allocate_failed = false;
+    for (auto* sequence : active_sequences) {
+      const size_t updated_num_tokens =
+          sequence->num_tokens() + min_speculative_tokens_required_;
+      if (!kv_cache_manager_->allocate(sequence, updated_num_tokens)) {
+        allocate_failed = true;
+        break;
+      }
+      if (sequence->if_cache_block_for_prefill()) {
+        kv_cache_manager_->cache(sequence);
+      }
+      candidate_sequences.emplace_back(sequence);
+      candidate_token_budgets.emplace_back(decode_step_tokens);
+      allocated_tokens += decode_step_tokens;
+      allocated_seqs += 1;
+    }
+
+    if (allocate_failed) {
+      LOG(ERROR) << "Beam strict scheduling allocation failed. "
+                 << "request_id=" << request->request_id()
+                 << ", beam=" << request->check_beam_search();
+      clear_mtp_bootstrap(request.get());
+      kv_cache_manager_->deallocate(request.get());
+      request->set_preempted();
+      candidate_sequences.clear();
+      candidate_token_budgets.clear();
+      allocated_tokens = 0;
+      allocated_seqs = 0;
+      return true;
+    }
+
+    if (options_.enable_latency_aware_schedule() &&
+        !(options_.instance_role().has_value() &&
+          options_.instance_role().value() == InstanceRole::PREFILL)) {
+      for (auto* sequence : candidate_sequences) {
+        allocated_estimate_latency +=
+            profile_manager_->predict_step_time(sequence, false);
+      }
+    }
+  }
+
+  return true;
+}
+
 void ContinuousScheduler::handle_decode_requests(
     double& latency_budget,
     double& estimate_latency,
@@ -618,107 +745,33 @@ void ContinuousScheduler::handle_decode_requests(
     size_t allocated_seqs = 0;
     double allocated_estimate_latency = 0;
 
-    if (request->check_beam_search()) {
-      std::vector<Sequence*> active_sequences;
-      active_sequences.reserve(num_sequences);
-      for (auto& seq : request->sequences()) {
-        if (!seq->finished()) {
-          active_sequences.emplace_back(seq.get());
-        }
-      }
-      if (active_sequences.empty()) {
+    const bool beam_decode_scheduled =
+        schedule_beam_decode_for_request(request,
+                                         latency_budget,
+                                         estimate_latency,
+                                         remaining_token_budget,
+                                         remaining_seq_budget,
+                                         candidate_sequences,
+                                         candidate_token_budgets,
+                                         has_enough_budget,
+                                         has_enough_blocks,
+                                         allocated_tokens,
+                                         allocated_seqs,
+                                         allocated_estimate_latency);
+
+    if (beam_decode_scheduled) {
+      if (request->preempted()) {
         running_queue->pop_top();
+        if (request->offline()) {
+          waiting_priority_queue_offline_->push(request);
+        } else {
+          waiting_priority_queue_->push(request);
+        }
         continue;
       }
-
-      const size_t decode_step_tokens = min_speculative_tokens_required_ + 1;
-      if (decode_step_tokens * active_sequences.size() >
-              remaining_token_budget ||
-          active_sequences.size() > remaining_seq_budget) {
-        has_enough_budget = false;
-      }
-
-      if (has_enough_budget && options_.enable_latency_aware_schedule() &&
-          !(options_.instance_role().has_value() &&
-            options_.instance_role().value() == InstanceRole::PREFILL)) {
-        for (auto* sequence : active_sequences) {
-          const double seq_estimate_latency =
-              profile_manager_->predict_step_time(sequence, false);
-          if (estimate_latency + allocated_estimate_latency +
-                  seq_estimate_latency >
-              latency_budget) {
-            has_enough_budget = false;
-            break;
-          }
-          allocated_estimate_latency += seq_estimate_latency;
-        }
-      }
-
-      // Reset estimation value. It will be recomputed on successful allocation.
-      allocated_estimate_latency = 0.0;
-
-      if (has_enough_budget) {
-        const size_t block_size = kv_cache_manager_->block_size();
-        size_t needed_blocks = 0;
-        for (auto* sequence : active_sequences) {
-          const size_t updated_num_tokens =
-              sequence->num_tokens() + min_speculative_tokens_required_;
-          needed_blocks += estimate_decode_extra_blocks(
-              sequence, updated_num_tokens, block_size);
-        }
-
-        const int32_t dp_rank = active_sequences.front()->dp_rank();
-        const size_t free_blocks =
-            get_sequence_free_blocks_for_rank(kv_cache_manager_, dp_rank);
-        if (needed_blocks > free_blocks) {
-          has_enough_blocks = false;
-        }
-      }
-
-      if (has_enough_budget && has_enough_blocks) {
-        bool allocate_failed = false;
-        for (auto* sequence : active_sequences) {
-          const size_t updated_num_tokens =
-              sequence->num_tokens() + min_speculative_tokens_required_;
-          if (!kv_cache_manager_->allocate(sequence, updated_num_tokens)) {
-            allocate_failed = true;
-            break;
-          }
-          if (sequence->if_cache_block_for_prefill()) {
-            kv_cache_manager_->cache(sequence);
-          }
-          candidate_sequences.emplace_back(sequence);
-          candidate_token_budgets.emplace_back(decode_step_tokens);
-          allocated_tokens += decode_step_tokens;
-          allocated_seqs += 1;
-        }
-
-        if (allocate_failed) {
-          LOG(ERROR) << "Beam strict scheduling allocation failed. "
-                     << "request_id=" << request->request_id()
-                     << ", beam=" << request->check_beam_search();
-          // Fallback to full request deallocation to avoid inconsistent
-          // per-sequence states.
-          clear_mtp_bootstrap(request.get());
-          kv_cache_manager_->deallocate(request.get());
-          running_queue->pop_top();
-          request->set_preempted();
-          if (request->offline()) {
-            waiting_priority_queue_offline_->push(request);
-          } else {
-            waiting_priority_queue_->push(request);
-          }
-          continue;
-        }
-
-        if (options_.enable_latency_aware_schedule() &&
-            !(options_.instance_role().has_value() &&
-              options_.instance_role().value() == InstanceRole::PREFILL)) {
-          for (auto* sequence : candidate_sequences) {
-            allocated_estimate_latency +=
-                profile_manager_->predict_step_time(sequence, false);
-          }
-        }
+      if (candidate_sequences.empty()) {
+        running_queue->pop_top();
+        continue;
       }
     } else {
       for (auto& sequence : request->sequences()) {

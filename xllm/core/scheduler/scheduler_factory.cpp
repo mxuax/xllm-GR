@@ -95,9 +95,14 @@ std::unique_ptr<DiTScheduler> create_dit_scheduler(
   return std::make_unique<DiTDynamicBatchScheduler>(engine, options);
 }
 
-std::unique_ptr<FixedStepsScheduler> create_fixed_steps_scheduler(
+std::unique_ptr<ContinuousScheduler> create_fixed_steps_scheduler(
     Engine* engine,
     ContinuousScheduler::Options options) {
+  if (options.enable_chunked_prefill()) {
+    // REC uses RecEngine::get_max_steps_from_batch() == 1 with chunked prefill
+    // so each scheduler step performs a single forward pass.
+    return std::make_unique<ChunkedPrefillScheduler>(engine, options);
+  }
   return std::make_unique<FixedStepsScheduler>(engine, options);
 }
 

@@ -175,6 +175,8 @@ struct RequestState final {
   std::optional<Call*> call_;
 
   std::vector<SampleSlot> sample_slots;
+
+  bool force_disable_chunked_prefill = false;
 };
 
 }  // namespace xllm

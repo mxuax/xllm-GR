@@ -15,26 +15,34 @@ limitations under the License.
 
 #include "c_api/rec.h"
 
-#include <folly/Unit.h>
+#include <absl/time/clock.h>
+#include <absl/time/time.h>
 #include <folly/experimental/coro/Timeout.h>
 #include <folly/futures/Future.h>
 #include <glog/logging.h>
 #include <pthread.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 
+#include "core/distributed_runtime/openonerec_orchestrator.h"
 #include "core/framework/config/beam_search_config.h"
 #include "core/framework/config/execution_config.h"
 #include "core/framework/config/kv_cache_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/openonerec_config.h"
 #include "core/framework/config/rec_config.h"
 #include "core/framework/config/scheduler_config.h"
 #include "core/framework/model_loader.h"
 #include "core/util/cpu_affinity.h"
+#include "core/util/model_config_utils.h"
+#include "core/util/rec_model_utils.h"
 #include "helper.h"
 
 XLLM_CAPI_EXPORT XLLM_REC_Handler* xllm_rec_create(void) {
@@ -49,6 +57,8 @@ XLLM_CAPI_EXPORT XLLM_REC_Handler* xllm_rec_create(void) {
 XLLM_CAPI_EXPORT void xllm_rec_destroy(XLLM_REC_Handler* handler) {
   if (!handler) return;
 
+  // Tear down scheduler/workers first; match xllm_llm_destroy (no blocking
+  // join).
   handler->master.reset();
   handler->executor.reset();
   handler->model_ids.clear();
@@ -88,13 +98,17 @@ XLLM_CAPI_EXPORT bool xllm_rec_initialize(
       return false;
     }
 
+    const std::string model_type =
+        xllm::util::get_model_type(model_path, "rec");
+    const bool use_llm_backend = xllm::is_llmrec_model_type(model_type);
+
     xllm::Options options;
     options.model_path(model_path)
         .task_type(xllm_init_options.task)
         .devices(devices)
         .draft_model_path(xllm_init_options.draft_model)
         .draft_devices(xllm_init_options.draft_devices)
-        .backend("rec")
+        .backend(use_llm_backend ? "llm" : "rec")
         .block_size(xllm_init_options.block_size)
         .max_cache_size(xllm_init_options.max_cache_size)
         .max_memory_utilization(xllm_init_options.max_memory_utilization)
@@ -123,6 +137,10 @@ XLLM_CAPI_EXPORT bool xllm_rec_initialize(
         .enable_shm(xllm_init_options.enable_shm)
         .is_local(true)
         .server_idx(xllm_init_options.server_idx);
+    if (use_llm_backend) {
+      LOG(INFO) << "Rec C API(LlmRec): using llm worker backend for model_type="
+                << model_type;
+    }
 
     // @TODO: Currently, gflags are configured through hard coding, which needs
     // to be improved in the future. For example, a separate gflags
@@ -135,6 +153,17 @@ XLLM_CAPI_EXPORT bool xllm_rec_initialize(
     // The fields copied from init options below are read from FLAGS_* today.
     // beam_width/block_size/max_tokens/max_seqs are also represented in
     // Options, so duplicated values must stay aligned.
+    ::xllm::OpenOneRecConfig::get_instance().initialize();
+    if (const char* max_inflight_env = std::getenv("XLLM_MAX_INFLIGHT");
+        max_inflight_env != nullptr && max_inflight_env[0] != '\0') {
+      ::xllm::OpenOneRecConfig::get_instance().openonerec_max_inflight_requests(
+          std::atoi(max_inflight_env));
+    }
+    if (::xllm::OpenOneRecConfig::get_instance()
+            .enable_openonerec_two_stage()) {
+      xllm_init_options.max_decode_rounds = 0;
+    }
+
     FLAGS_beam_width = xllm_init_options.beam_width;
     FLAGS_max_decode_rounds = xllm_init_options.max_decode_rounds;
     FLAGS_max_seqs_per_batch = xllm_init_options.max_seqs_per_batch;
@@ -380,6 +409,226 @@ XLLM_CAPI_EXPORT XLLM_Response* xllm_rec_chat_completions(
       nullptr,
       timeout_ms,
       request_params);
+}
+
+namespace {
+
+::xllm::OpenOneRecRequestConfig build_openonerec_config(
+    const XLLM_OpenOneRecRequestParams* params) {
+  ::xllm::OpenOneRecRequestConfig config;
+  config.enable_thinking = params->enable_thinking;
+  config.max_thinking_tokens =
+      static_cast<int32_t>(params->max_thinking_tokens);
+  config.num_beams = static_cast<int32_t>(params->num_beams);
+  config.max_sid_tokens = static_cast<int32_t>(params->max_sid_tokens);
+  config.stage1_repetition_penalty = params->stage1_repetition_penalty;
+  config.temperature = params->temperature;
+  config.top_p = params->top_p;
+  config.top_k = params->top_k;
+  config.thinking_stop = params->thinking_stop;
+  config.sid_begin_token = params->sid_begin_token;
+  config.include_stop_in_output = params->include_stop_in_output;
+  return config;
+}
+
+XLLM_Response* build_openonerec_response(
+    const char* model_id,
+    const ::xllm::OpenOneRecRunResult& run) {
+  if (run.output.status.has_value() && !run.output.status->ok()) {
+    return xllm::helper::build_error_response(
+        "", XLLM_StatusCode::kInternalError, run.output.status->message());
+  }
+  XLLM_Response* response = xllm::helper::build_success_response(
+      xllm::helper::InferenceType::REC_COMPLETIONS,
+      run.output,
+      ::xllm::RecPipelineType::kLlmRecDefault,
+      "",
+      absl::ToUnixSeconds(absl::Now()),
+      model_id);
+  response->has_openonerec_timing = true;
+  response->openonerec_timing.stage1_latency_ms = run.stage1_latency_ms;
+  response->openonerec_timing.stage2_latency_ms = run.stage2_latency_ms;
+  return response;
+}
+
+struct OpenOneRecHandleImpl {
+  XLLM_REC_Handler* handler = nullptr;
+  std::string session_id;
+  std::atomic<bool> done{false};
+  XLLM_Response* response = nullptr;
+  XLLM_OpenOneRecCompletionCallback callback = nullptr;
+  void* user_data = nullptr;
+  std::mutex mutex;
+};
+
+}  // namespace
+
+XLLM_CAPI_EXPORT void xllm_rec_openonerec_request_params_default(
+    XLLM_OpenOneRecRequestParams* params) {
+  if (params == nullptr) {
+    return;
+  }
+  *params = {};
+  params->enable_thinking = true;
+  params->max_thinking_tokens = 1000;
+  params->num_beams = 16;
+  params->max_sid_tokens = 3;
+  params->stage1_repetition_penalty = 1.0f;
+  params->temperature = 0.0f;
+  params->top_p = 1.0f;
+  params->top_k = -1;
+  params->include_stop_in_output = false;
+  snprintf(params->thinking_stop, sizeof(params->thinking_stop), "</think>");
+  snprintf(params->sid_begin_token,
+           sizeof(params->sid_begin_token),
+           "<|sid_begin|>");
+}
+
+XLLM_CAPI_EXPORT XLLM_Response* xllm_rec_openonerec_generate(
+    XLLM_REC_Handler* handler,
+    const char* model_id,
+    const char* prompt,
+    const int32_t* prompt_token_ids,
+    size_t prompt_token_ids_size,
+    uint32_t timeout_ms,
+    const XLLM_OpenOneRecRequestParams* params) {
+  if (!handler || !handler->initialized || !handler->master || !model_id ||
+      !prompt || !params) {
+    return xllm::helper::build_error_response(
+        "", XLLM_StatusCode::kInvalidRequest, "Invalid OpenOneRec request");
+  }
+
+  std::optional<std::vector<int>> prompt_tokens;
+  if (prompt_token_ids != nullptr && prompt_token_ids_size > 0) {
+    prompt_tokens = std::vector<int>(prompt_token_ids,
+                                     prompt_token_ids + prompt_token_ids_size);
+  }
+
+  ::xllm::OpenOneRecRequestConfig config = build_openonerec_config(params);
+
+  try {
+    if (!handler->executor) {
+      return xllm::helper::build_error_response(
+          "",
+          XLLM_StatusCode::kInternalError,
+          "REC executor is not initialized");
+    }
+    auto promise_ptr = std::make_shared<folly::Promise<XLLM_Response*>>();
+    auto future = promise_ptr->getFuture();
+    ::xllm::submit_openonerec_inference(
+        *handler->master,
+        std::string(prompt),
+        prompt_tokens,
+        config,
+        [promise_ptr, model_id = std::string(model_id)](
+            ::xllm::OpenOneRecRunResult run) mutable {
+          try {
+            promise_ptr->setValue(
+                build_openonerec_response(model_id.c_str(), run));
+          } catch (const std::exception& ex) {
+            promise_ptr->setValue(xllm::helper::build_error_response(
+                "", XLLM_StatusCode::kInternalError, ex.what()));
+          }
+        });
+
+    return std::move(future)
+        .via(handler->executor.get())
+        .within(std::chrono::milliseconds(timeout_ms))
+        .get();
+  } catch (const folly::FutureTimeout&) {
+    return xllm::helper::build_error_response(
+        "", XLLM_StatusCode::kTimeout, "OpenOneRec request timed out");
+  } catch (const std::exception& ex) {
+    return xllm::helper::build_error_response(
+        "", XLLM_StatusCode::kInternalError, ex.what());
+  }
+}
+
+XLLM_CAPI_EXPORT XLLM_OpenOneRecHandle* xllm_rec_openonerec_generate_async(
+    XLLM_REC_Handler* handler,
+    const char* model_id,
+    const char* prompt,
+    const int32_t* prompt_token_ids,
+    size_t prompt_token_ids_size,
+    const XLLM_OpenOneRecRequestParams* params,
+    XLLM_OpenOneRecCompletionCallback callback,
+    void* user_data) {
+  if (!handler || !handler->initialized || !handler->master || !model_id ||
+      !prompt || !params) {
+    return nullptr;
+  }
+
+  std::optional<std::vector<int>> prompt_tokens;
+  if (prompt_token_ids != nullptr && prompt_token_ids_size > 0) {
+    prompt_tokens = std::vector<int>(prompt_token_ids,
+                                     prompt_token_ids + prompt_token_ids_size);
+  }
+
+  auto* openonerec_handle = new OpenOneRecHandleImpl();
+  openonerec_handle->handler = handler;
+  openonerec_handle->callback = callback;
+  openonerec_handle->user_data = user_data;
+
+  const auto config = build_openonerec_config(params);
+  openonerec_handle->session_id = ::xllm::submit_openonerec_inference(
+      *handler->master,
+      std::string(prompt),
+      prompt_tokens,
+      config,
+      [openonerec_handle, model_id = std::string(model_id)](
+          ::xllm::OpenOneRecRunResult run) mutable {
+        XLLM_Response* response =
+            build_openonerec_response(model_id.c_str(), run);
+        XLLM_OpenOneRecCompletionCallback cb = nullptr;
+        void* ud = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(openonerec_handle->mutex);
+          openonerec_handle->response = response;
+          openonerec_handle->done.store(true, std::memory_order_release);
+          cb = openonerec_handle->callback;
+          ud = openonerec_handle->user_data;
+        }
+        if (cb != nullptr) {
+          cb(response, ud);
+        }
+      });
+  if (openonerec_handle->session_id.empty()) {
+    delete openonerec_handle;
+    return nullptr;
+  }
+  return reinterpret_cast<XLLM_OpenOneRecHandle*>(openonerec_handle);
+}
+
+XLLM_CAPI_EXPORT XLLM_Response* xllm_rec_openonerec_try_get(
+    XLLM_OpenOneRecHandle* handle) {
+  if (handle == nullptr) {
+    return nullptr;
+  }
+  auto* impl = reinterpret_cast<OpenOneRecHandleImpl*>(handle);
+  std::lock_guard<std::mutex> lock(impl->mutex);
+  if (!impl->done.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+  return impl->response;
+}
+
+XLLM_CAPI_EXPORT void xllm_rec_openonerec_cancel(
+    XLLM_OpenOneRecHandle* handle) {
+  if (handle == nullptr) {
+    return;
+  }
+  auto* impl = reinterpret_cast<OpenOneRecHandleImpl*>(handle);
+  if (impl->handler == nullptr || impl->handler->master == nullptr) {
+    return;
+  }
+  if (!impl->session_id.empty()) {
+    ::xllm::cancel_openonerec_session(*impl->handler->master, impl->session_id);
+  }
+}
+
+XLLM_CAPI_EXPORT void xllm_rec_openonerec_free_handle(
+    XLLM_OpenOneRecHandle* handle) {
+  delete reinterpret_cast<OpenOneRecHandleImpl*>(handle);
 }
 
 XLLM_CAPI_EXPORT void xllm_rec_free_response(XLLM_Response* resp) {

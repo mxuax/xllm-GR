@@ -337,6 +337,23 @@ class ContinuousScheduler : public Scheduler {
       bool block_exhausted);
   void handle_running_requests(std::shared_ptr<Request> request);
 
+  // Beam decode uses strict all-active-sequence block accounting (beam swap).
+  // Returns false for non-beam requests or beam requests still in chunked
+  // prefill so the caller can use per-sequence chunked scheduling.
+  bool schedule_beam_decode_for_request(
+      const std::shared_ptr<Request>& request,
+      double& latency_budget,
+      double& estimate_latency,
+      size_t& remaining_token_budget,
+      size_t& remaining_seq_budget,
+      std::vector<Sequence*>& candidate_sequences,
+      std::vector<size_t>& candidate_token_budgets,
+      bool& has_enough_budget,
+      bool& has_enough_blocks,
+      size_t& allocated_tokens,
+      size_t& allocated_seqs,
+      double& allocated_estimate_latency);
+
   bool check_if_enough_to_evict(RequestPriorityQueue* running_queue_to_evict,
                                 Sequence* prefill_sequence,
                                 size_t max_handle_num_tokens,

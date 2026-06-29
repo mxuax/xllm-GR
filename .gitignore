@@ -1,36 +1,46 @@
 # Visual Studio Code
 /.vscode*
+.vscode/
 
-# Idea
+# JetBrains
 /.idea
+.idea/
 /cmake-build-debug/
 /cmake-build-release/
 
-# CMake
+# CMake / native builds
 /build*
+build/
+cmake-build-*/
 
 # vcpkg
 /.vcpkg*
+.vcpkg/
 
 # cache
 /.*cache
+.cache/
+.ccache/
 
 # deps
 /.deps
+.deps/
 
 # libtorch
 /libtorch
+libtorch/
 
 # tests
 /Testing*
+Testing/
 
-# rust
+# rust / cargo local cache (often root-owned inside Docker)
+.cargo/
 Cargo.lock
-
+target/
 
 # distribution / packaging
 .Python
-build/
 dist/
 eggs/
 .eggs/
@@ -41,21 +51,67 @@ wheels/
 *.egg
 MANIFEST
 
-# Python module builds
-*.egg-info/
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pkl_memoize_py3/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Python extension modules (built artifacts)
 xllm/*.pyd
 xllm/*.so
 xllm/version.py
-__pycache__/
-.pkl_memoize_py3/
 
 # compile_commands.json from nvbench
 compile_commands.json
 
 # ascend kernel meta files
 /kernel_meta
+kernel_meta/
 
-# local files
+# local runtime
 /local
 /logs
 /log
+logs/
+*.log
+nohup.out
+
+# Benchmark outputs (regenerate via scripts/)
+compare_results/
+results/
+preds_*/
+predictions/
+profiling/
+*.nsys-rep
+*.sqlite
+
+# Docker image exports (large binaries)
+docker/*.tar
+docker/*.tar.gz
+docker/*.tgz
+
+# Secrets and local env
+.env
+.env.*
+*.pem
+credentials.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Cursor / agent artifacts (optional local tooling)
+.cursor/
+.agents/
+
+# Temporary benchmark config dumps
+.vllm_defaults.json

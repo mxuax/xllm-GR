@@ -154,7 +154,14 @@ class Request : public RequestBase {
   }
 
   bool is_chunked_prefill_stage() const {
+    if (force_disable_chunked_prefill()) {
+      return false;
+    }
     return sequences_group_->is_chunked_prefill_stage();
+  }
+
+  bool force_disable_chunked_prefill() const {
+    return state_.force_disable_chunked_prefill;
   }
 
   void record_num_prefix_cache_tokens();
